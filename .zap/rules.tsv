@@ -1,0 +1,4 @@
+10049	IGNORE	(Storable and Cacheable Content - informativno, nije ranjivost za ovaj API)
+10104	IGNORE	(User Agent Fuzzer - informativno)
+40018	FAIL	(SQL Injection)
+40012	FAIL	(Cross Site Scripting - Reflected)

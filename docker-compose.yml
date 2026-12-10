@@ -1,0 +1,18 @@
+# Lokalno pokretanje aplikacije: docker compose up --build
+# Port je vezan samo za 127.0.0.1, pa aplikacija nije dostupna sa mreže.
+services:
+  app:
+    build: .
+    image: vuln-app:local
+    container_name: vuln-app
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      # Nakon zakrpe hardcoded ključa aplikacija čita ključ odavde.
+      JWT_SECRET: ${JWT_SECRET:-lokalni-dev-kljuc-samo-za-testiranje}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s

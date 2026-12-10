@@ -1,0 +1,134 @@
+# Vlastita Semgrep pravila prilagođena ovom projektu (FastAPI + sqlite3).
+# Pokreću se UZ službene registry pakete (p/owasp-top-ten, p/python, p/secrets).
+# Korisno za izvještaj: pokazuje kako tim može dopisati pravilo za obrazac
+# koji generička pravila ne hvataju.
+
+rules:
+  - id: sqlite-sql-built-from-fstring
+    languages: [python]
+    severity: ERROR
+    message: >-
+      SQL upit je sastavljen f-stringom ili spajanjem stringova i proslijeđen
+      u execute(). Napadač može ubaciti SQL (SQL injection). Koristite
+      parametrizovani upit: execute("... WHERE x = ?", (vrijednost,)).
+    metadata:
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+      owasp: "A05:2025 - Injection"
+      category: security
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: |
+              $Q = f"..."
+              ...
+              $CONN.execute($Q, ...)
+          - pattern: $CONN.execute(f"...", ...)
+          - pattern: |
+              $Q = "..." + $X
+              ...
+              $CONN.execute($Q, ...)
+          - pattern: $CONN.execute("..." + $X, ...)
+          - pattern: $CONN.execute("..." % $X, ...)
+          - pattern: $CONN.execute("...".format(...), ...)
+
+  - id: jwt-hardcoded-secret
+    languages: [python]
+    severity: ERROR
+    message: >-
+      JWT ključ je upisan direktno u kod. Ko vidi repozitorij može potpisati
+      vlastiti token i predstaviti se kao bilo koji korisnik. Ključ čitajte iz
+      environment varijable (os.environ) ili GitHub Secrets.
+    metadata:
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A04:2025 - Cryptographic Failures"
+      category: security
+      confidence: HIGH
+    # Semgrep prati konstante (constant propagation), pa "..." hvata i
+    # slučaj kad je ključ prvo upisan u varijablu, npr. JWT_SECRET = "abc".
+    pattern-either:
+      - pattern: jwt.encode($PAYLOAD, "...", ...)
+      - pattern: jwt.decode($TOKEN, "...", ...)
+
+  - id: weak-password-hash-md5
+    languages: [python]
+    severity: WARNING
+    message: >-
+      MD5 se koristi za heširanje lozinki. MD5 je brz i bez soli, pa se
+      lozinke lako probijaju. Koristite bcrypt, argon2 ili hashlib.scrypt.
+    metadata:
+      cwe: "CWE-916: Use of Password Hash With Insufficient Computational Effort"
+      owasp: "A04:2025 - Cryptographic Failures"
+      category: security
+    pattern: hashlib.md5(...)
+
+  - id: fastapi-html-response-from-fstring
+    languages: [python]
+    severity: ERROR
+    message: >-
+      HTML odgovor je sastavljen f-stringom bez escapeovanja. Ako vrijednost
+      dolazi od korisnika, moguć je reflektovani XSS. Koristite html.escape()
+      ili Jinja2 sa autoescape=True.
+    metadata:
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation"
+      owasp: "A05:2025 - Injection"
+      category: security
+    pattern-either:
+      - pattern: HTMLResponse(f"...", ...)
+      - pattern: HTMLResponse(content=f"...", ...)
+
+  - id: cors-wildcard-with-credentials
+    languages: [python]
+    severity: WARNING
+    message: >-
+      CORS dozvoljava sve izvore (*) uz allow_credentials=True. Bilo koja
+      stranica tada može slati zahtjeve u ime prijavljenog korisnika.
+      Navedite tačan spisak dozvoljenih izvora.
+    metadata:
+      cwe: "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+      owasp: "A02:2025 - Security Misconfiguration"
+      category: security
+    pattern: |
+      $APP.add_middleware(CORSMiddleware, ..., allow_origins=["*"], ..., allow_credentials=True, ...)
+
+  - id: fastapi-debug-enabled
+    languages: [python]
+    severity: WARNING
+    message: >-
+      FastAPI je pokrenut sa debug=True. U produkciji to otkriva detalje
+      grešaka napadaču.
+    metadata:
+      cwe: "CWE-489: Active Debug Code"
+      owasp: "A02:2025 - Security Misconfiguration"
+      category: security
+    pattern: FastAPI(..., debug=True, ...)
+
+  - id: stack-trace-returned-to-client
+    languages: [python]
+    severity: WARNING
+    message: >-
+      Stack trace (traceback.format_exc) se vraća klijentu. Otkriva putanje,
+      SQL upite i strukturu koda. Logujte ga na serveru, a klijentu vratite
+      generičku poruku.
+    metadata:
+      cwe: "CWE-209: Generation of Error Message Containing Sensitive Information"
+      owasp: "A10:2025 - Mishandling of Exceptional Conditions"
+      category: security
+    patterns:
+      - pattern-inside: |
+          return JSONResponse(...)
+      - pattern: traceback.format_exc()
+
+  - id: cookie-without-security-flags
+    languages: [python]
+    severity: WARNING
+    message: >-
+      Kolačić se postavlja bez httponly i samesite. JavaScript ga može
+      pročitati (XSS) i šalje se uz zahtjeve sa drugih sajtova (CSRF).
+    metadata:
+      cwe: "CWE-1004: Sensitive Cookie Without 'HttpOnly' Flag"
+      owasp: "A02:2025 - Security Misconfiguration"
+      category: security
+    patterns:
+      - pattern: $RESP.set_cookie(...)
+      - pattern-not: $RESP.set_cookie(..., httponly=True, ..., samesite=$S, ...)
+      - pattern-not: $RESP.set_cookie(..., samesite=$S, ..., httponly=True, ...)
