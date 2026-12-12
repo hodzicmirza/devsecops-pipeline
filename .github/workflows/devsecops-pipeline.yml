@@ -301,12 +301,15 @@ jobs:
       security-events: write
     env:
       TRIVY_IMAGE: ${{ inputs.trivy-image }}
-      DOCKERFILE: ${{ inputs.dockerfile }}
-      DOCKER_CONTEXT: ${{ inputs.docker-context }}
+      APP_DOCKERFILE: ${{ inputs.dockerfile }}
+      BUILD_CONTEXT: ${{ inputs.docker-context }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Napomena: env varijable se namjerno NE zovu DOCKER_CONTEXT ili
+      # DOCKER_HOST, jer ih Docker CLI cita kao vlastita podesavanja.
 
       # Svaki sken se radi JEDNOM (JSON), a SARIF se dobija konverzijom
       # (trivy convert). JSON je potpuniji izvjestaj za ljude, SARIF ide u
@@ -332,7 +335,7 @@ jobs:
       - name: Trivy image - paketi u Docker imageu
         if: hashFiles(inputs.dockerfile) != ''
         run: |
-          docker build -f "$DOCKERFILE" -t "$APP_IMAGE" "$DOCKER_CONTEXT"
+          docker build -f "$APP_DOCKERFILE" -t "$APP_IMAGE" "$BUILD_CONTEXT"
           docker save "$APP_IMAGE" -o "$RUNNER_TEMP/app-image.tar"
           docker run --rm \
             -v "$RUNNER_TEMP/app-image.tar:/image.tar:ro" \
@@ -411,11 +414,11 @@ jobs:
       - name: Build i pokretanje aplikacije u Dockeru
         env:
           APP_ENV: ${{ secrets.app-env }}
-          DOCKERFILE: ${{ inputs.dockerfile }}
-          DOCKER_CONTEXT: ${{ inputs.docker-context }}
+          APP_DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_CONTEXT: ${{ inputs.docker-context }}
           APP_PORT: ${{ inputs.app-port }}
         run: |
-          docker build -f "$DOCKERFILE" -t "$APP_IMAGE" "$DOCKER_CONTEXT"
+          docker build -f "$APP_DOCKERFILE" -t "$APP_IMAGE" "$BUILD_CONTEXT"
           printf '%s\n' "$APP_ENV" > "$RUNNER_TEMP/app.env"
           # Port vezan samo za 127.0.0.1: aplikacija nije javno izlozena.
           docker run -d --name app \
@@ -473,6 +476,7 @@ jobs:
       - name: Logovi aplikacije i gasenje
         if: always()
         run: |
+          mkdir -p reports
           docker logs app > reports/app.log 2>&1 || true
           docker rm -f app || true
           rm -f reports/rules.tsv "$RUNNER_TEMP/app.env"

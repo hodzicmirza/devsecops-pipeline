@@ -725,6 +725,7 @@ Testovi: funkcionalni 13 od 13 prolaze, sigurnosni 9 od 9 padaju.
 | Lokalno: ZAP ne može doći do aplikacije na macOS/Windows | Docker Desktop; skripta tada sama koristi `host.docker.internal` |
 | Lokalno: stari izvještaji pripadaju root korisniku | nastali su sa starijom verzijom skripte; obrišite `reports/` (`rm -rf reports`) |
 | Upozorenje "Process completed with exit code 1" u `tests` jobu | očekivano: to su sigurnosni testovi koji namjerno padaju na ranjivoj verziji |
+| `context not found` ili `no builder "." found` u Docker koraku | env varijabla se zove `DOCKER_CONTEXT` (ili drugo ime koje Docker CLI čita). U pipelineu se zato koristi `BUILD_CONTEXT` |
 | Drugi repozitorij: "workflow was not found" | pogrešan SHA ili privatni repozitorij bez dozvole pristupa (odjeljak 8.1) |
 
 ---
