@@ -1,0 +1,24 @@
+# Dependabot odrzava pinove svjezim: kad izadje nova verzija akcije ili
+# baznog imagea, otvara pull request sa novim SHA/digestom, pa pipeline
+# ponovo provjerava izmjenu prije spajanja.
+#
+# pip NIJE ukljucen namjerno: app/requirements.txt sadrzi ranjive verzije
+# (PyJWT 2.3.0, Jinja2 3.1.2) koje su dio zadatka i krpe se rucno u Fazi 2.
+# Dependabot ALERTS za njih i dalje rade (Settings -> Code security).
+#
+# Imagee alata (Semgrep, Trivy, ZAP) u devsecops-pipeline.yml Dependabot ne
+# vidi, jer su upisani kao tekst inputa; njih azurirajte rucno (README, 9.3).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

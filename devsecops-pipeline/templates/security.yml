@@ -1,0 +1,57 @@
+# Sablon za BILO KOJI drugi repozitorij.
+# Kopirajte ga u <vas-repo>/.github/workflows/security.yml i prilagodite
+# dio "with:". Sve sto nije navedeno koristi podrazumijevanu vrijednost iz
+# devsecops-pipeline.yml (spisak inputa je u README.md, sekcija 8).
+#
+# <commit-sha> zamijenite punim SHA commita ovog repozitorija koji zelite
+# koristiti, npr.:
+#   gh api repos/hodzicmirza/devsecops-tema4/commits/main --jq .sha
+# Ne koristite @main: grana se mijenja, SHA ne.
+
+name: Security pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  devsecops:
+    uses: hodzicmirza/devsecops-tema4/.github/workflows/devsecops-pipeline.yml@<commit-sha> # main
+    with:
+      # Testovi (Python/pytest). Za projekte bez pytesta: run-tests: false
+      run-tests: true
+      python-version: "3.12"
+      install-command: "pip install -r requirements.txt"
+      dependency-file: "requirements.txt"
+      functional-test-args: ""
+      security-test-args: ""
+
+      # SAST
+      semgrep-configs: "p/owasp-top-ten p/python p/secrets"
+      semgrep-targets: "."
+      codeql-languages: python
+
+      # SCA + DAST: aplikacija se build-a iz Dockerfilea i pokrece lokalno
+      # na runneru. Bez Dockerfilea: run-dast: false (Trivy fs i dalje radi).
+      dockerfile: Dockerfile
+      run-dast: true
+      app-port: 8000
+      health-path: /health
+      openapi-path: ""          # npr. /openapi.json za aktivni API scan
+
+      enforce-gate: ${{ vars.SECURITY_GATE == 'true' }}
+    # Ako aplikacija treba environment varijable (jedna po liniji):
+    # secrets:
+    #   app-env: |
+    #     DATABASE_URL=${{ secrets.DATABASE_URL }}
+    #     SECRET_KEY=${{ secrets.SECRET_KEY }}

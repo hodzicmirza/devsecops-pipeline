@@ -3,7 +3,7 @@
 tests
 reports
 docs
-scripts
+devsecops-pipeline
 .zap
 .semgrep
 **/__pycache__

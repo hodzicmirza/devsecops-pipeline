@@ -1,0 +1,7 @@
+# actionlint (v1.7.12) jos ne poznaje svojstva job.workflow_repository i
+# job.workflow_sha, koja GitHub dokumentuje u "job" kontekstu. Ignorisemo
+# samo tu poruku i samo u reusable workflowu.
+paths:
+  .github/workflows/devsecops-pipeline.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined'
