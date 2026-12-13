@@ -1,5 +1,7 @@
 # Tema 4: DevSecOps - SAST i DAST u CI/CD pipelineu uz AI sanaciju ranjivosti
 
+English version: [README.en.md](README.en.md)
+
 Ovaj repozitorij ima dva dijela koji rade zajedno:
 
 1. **DevSecOps pipeline kao višekratni paket** (`.github/workflows/devsecops-pipeline.yml`
@@ -13,6 +15,10 @@ Ovaj repozitorij ima dva dijela koji rade zajedno:
 
 Demo aplikacija koristi pipeline na potpuno isti način kao bilo koji drugi
 repozitorij. Jedina razlika je što ga poziva lokalnom putanjom (`./`).
+
+Repozitorij: `hodzicmirza/devsecops-pipeline` (ranije `devsecops-tema4`;
+GitHub stare linkove automatski preusmjerava, ali u `uses:` linijama
+koristite novo ime).
 
 > Napomena: aplikacija je namjerno ranjiva. Pokreće se isključivo lokalno
 > (port je vezan za `127.0.0.1`) ili unutar CI okruženja. Nikad je ne
@@ -457,7 +463,7 @@ se zato testira na demo aplikaciji u istom pull requestu.
    `<vaš-repo>/.github/workflows/security.yml`.
 2. Zamijenite `<commit-sha>` punim SHA commita ovog repozitorija:
    ```bash
-   gh api repos/hodzicmirza/devsecops-tema4/commits/main --jq .sha
+   gh api repos/hodzicmirza/devsecops-pipeline/commits/main --jq .sha
    ```
    Ne koristite `@main`: grana se mijenja, SHA ne (odjeljak 6).
 3. Prilagodite `with:` vašem projektu (tabela ispod).
@@ -475,7 +481,7 @@ permissions:
   security-events: write
 jobs:
   devsecops:
-    uses: hodzicmirza/devsecops-tema4/.github/workflows/devsecops-pipeline.yml@<commit-sha>
+    uses: hodzicmirza/devsecops-pipeline/.github/workflows/devsecops-pipeline.yml@<commit-sha>
     with:
       install-command: "pip install -r requirements.txt"
       dependency-file: "requirements.txt"
@@ -590,7 +596,7 @@ Skripta skenira projekat u trenutnom folderu, pa radi i za druge repozitorije:
 ```bash
 cd ~/drugi-projekat
 SEMGREP_CONFIGS="p/owasp-top-ten p/javascript" OPENAPI_PATH="" APP_PORT=3000 \
-  bash ~/devsecops-tema4/devsecops-pipeline/scripts/scan-local.sh
+  bash ~/devsecops-pipeline/devsecops-pipeline/scripts/scan-local.sh
 ```
 
 Podesive varijable su opisane na vrhu skripte (`SEMGREP_CONFIGS`,

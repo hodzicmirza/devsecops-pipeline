@@ -7,7 +7,7 @@
 # Poziv iz drugog repozitorija:
 #   jobs:
 #     security:
-#       uses: hodzicmirza/devsecops-tema4/.github/workflows/devsecops-pipeline.yml@<commit-sha> # vX.Y.Z
+#       uses: hodzicmirza/devsecops-pipeline/.github/workflows/devsecops-pipeline.yml@<commit-sha> # vX.Y.Z
 #       with: { ... }
 #
 # Sta radi (svaki job na svojoj virtualnoj masini, paralelno):

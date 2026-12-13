@@ -5,7 +5,7 @@
 #
 # <commit-sha> zamijenite punim SHA commita ovog repozitorija koji zelite
 # koristiti, npr.:
-#   gh api repos/hodzicmirza/devsecops-tema4/commits/main --jq .sha
+#   gh api repos/hodzicmirza/devsecops-pipeline/commits/main --jq .sha
 # Ne koristite @main: grana se mijenja, SHA ne.
 
 name: Security pipeline
@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   devsecops:
-    uses: hodzicmirza/devsecops-tema4/.github/workflows/devsecops-pipeline.yml@<commit-sha> # main
+    uses: hodzicmirza/devsecops-pipeline/.github/workflows/devsecops-pipeline.yml@<commit-sha> # main
     with:
       # Testovi (Python/pytest). Za projekte bez pytesta: run-tests: false
       run-tests: true
