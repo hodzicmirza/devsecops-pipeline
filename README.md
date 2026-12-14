@@ -812,8 +812,10 @@ Pokretanje na ranjivoj verziji (gate isključen):
 | Trivy fs (zavisnosti, tajne, Dockerfile) | 9 | 9 | 1 | 19 |
 | Trivy image | 18 | 41 | 23 | 82 |
 | ZAP API scan (aktivni) | 3 | 3 | 10 | 16 |
+| ZAP API scan sa prijavom (aktivni) | 3 | 3 | 10 | 16 |
 | ZAP Baseline (pasivni) | 0 | 3 | 7 | 10 |
-| **Ukupno** | **39** | **65** | **41** | **145** |
+| ZAP Full scan (aktivni, spider) | 5 | 4 | 7 | 16 |
+| **Ukupno** | **47** | **72** | **58** | **177** |
 
 Testovi: funkcionalni 13 od 13 prolaze, sigurnosni 9 od 9 padaju.
 
@@ -826,7 +828,8 @@ Testovi: funkcionalni 13 od 13 prolaze, sigurnosni 9 od 9 padaju.
 - **Trivy:** PyJWT 2.3.0 (CVE-2022-29217 i drugi, jedan CRITICAL), Jinja2
   3.1.2 (5 CVE-ova), Dockerfile bez `USER`, JWT tokeni u kodu. Image sken
   dodatno nalazi ranjive sistemske pakete baznog imagea.
-- **ZAP:** potvrđeni SQL injection i reflektovani XSS (aktivni sken),
+- **ZAP:** potvrđeni SQL injection i reflektovani XSS (aktivni `api` i
+  `full` sken; `full` ih nalazi i preko spidera, bez OpenAPI-ja),
   nedostajući CSP i anti-clickjacking headeri, greška 500 na `/products/10`.
 - **Nijedan alat:** IDOR (V9). Hvata ga samo test
   `test_idor_other_users_order_is_hidden`.

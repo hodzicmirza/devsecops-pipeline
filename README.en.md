@@ -845,8 +845,10 @@ Run on the vulnerable version (gate off):
 | Trivy fs (dependencies, secrets, Dockerfile) | 9 | 9 | 1 | 19 |
 | Trivy image | 18 | 41 | 23 | 82 |
 | ZAP API scan (active) | 3 | 3 | 10 | 16 |
+| ZAP API scan with login (active) | 3 | 3 | 10 | 16 |
 | ZAP Baseline (passive) | 0 | 3 | 7 | 10 |
-| **Total** | **39** | **65** | **41** | **145** |
+| ZAP Full scan (active, spider) | 5 | 4 | 7 | 16 |
+| **Total** | **47** | **72** | **58** | **177** |
 
 Tests: 13 of 13 functional tests pass, 9 of 9 security tests fail.
 
@@ -859,7 +861,8 @@ What each tool caught:
 - **Trivy:** PyJWT 2.3.0 (CVE-2022-29217 and others, one CRITICAL), Jinja2
   3.1.2 (5 CVEs), Dockerfile without `USER`, JWT tokens in code. The image scan
   also finds vulnerable system packages in the base image.
-- **ZAP:** confirmed SQL injection and reflected XSS (active scan), missing
+- **ZAP:** confirmed SQL injection and reflected XSS (active `api` and
+  `full` scans; `full` also finds them through the spider, without OpenAPI), missing
   CSP and anti-clickjacking headers, error 500 on `/products/10`.
 - **No tool:** IDOR (V9). Only the test `test_idor_other_users_order_is_hidden`
   catches it.
