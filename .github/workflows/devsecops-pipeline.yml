@@ -15,7 +15,10 @@
 #   semgrep  SAST: obrasci u izvornom kodu
 #   codeql   SAST: pracenje toka podataka (data flow)
 #   trivy    SCA: ranjive biblioteke, tajne, Dockerfile, Docker image
-#   dast     DAST: OWASP ZAP napada pokrenutu aplikaciju
+#   dast     DAST: OWASP ZAP napada pokrenutu aplikaciju; jedan job po skenu
+#            (baseline, full, api, api-auth, full-auth), svaki sa svjezom
+#            instancom aplikacije. *-auth skenovi se prvo prijave i provjere
+#            da prijava zaista daje pristup zasticenoj putanji.
 #   summary  spaja sve izvjestaje u tabelu i primjenjuje quality gate
 #
 # Sigurnost lanca snabdijevanja (supply chain):
@@ -29,7 +32,7 @@
 #     pinane na puni commit SHA; tag verzije je u komentaru.
 #   - Trivy skenira image iz .tar fajla, bez pristupa Docker socketu.
 #
-# Kako pipeline dolazi do svojih skripti (summarize.py, wait-for-app.sh):
+# Kako pipeline dolazi do svojih skripti (summarize.py, zap-scan.sh, ...):
 #   actions/checkout u pozvanom workflowu uvijek preuzima repozitorij
 #   POZIVAOCA. Zato se repozitorij pipelinea preuzima posebno, u folder
 #   .devsecops/, i to tacno na commit sa kojeg je ovaj workflow ucitan
@@ -120,13 +123,47 @@ on:
         type: string
         default: "/health"
       openapi-path:
-        description: "Putanja OpenAPI specifikacije za aktivni API scan (prazno = samo baseline)"
+        description: "Putanja OpenAPI specifikacije (treba za api i api-auth skenove)"
         type: string
         default: "/openapi.json"
+      zap-scans:
+        description: >-
+          JSON lista ZAP skenova; svaki ide u svoj job:
+          baseline (pasivni), full (spider + napadi), api (napadi iz OpenAPI),
+          api-auth i full-auth (isto, ali sa prijavljenim korisnikom)
+        type: string
+        default: '["baseline","api"]'
+      zap-max-minutes:
+        description: "Najduze trajanje aktivnog dijela jednog ZAP skena, u minutama"
+        type: number
+        default: 10
       zap-rules-file:
         description: "ZAP rules.tsv u repou pozivaoca (koristi se ako postoji)"
         type: string
         default: ".zap/rules.tsv"
+      # --------------------------------------- prijava za *-auth skenove
+      zap-auth-login-path:
+        description: "Putanja na koju se salje POST za prijavu"
+        type: string
+        default: "/login"
+      zap-auth-login-format:
+        description: "Kako se salju podaci za prijavu: json ili form"
+        type: string
+        default: "json"
+      zap-auth-type:
+        description: "bearer (token iz JSON odgovora u Authorization headeru) ili cookie (kolacici iz Set-Cookie)"
+        type: string
+        default: "bearer"
+      zap-auth-token-field:
+        description: "Polje sa tokenom u JSON odgovoru prijave (tacka za ugnijezdeno, npr. data.token)"
+        type: string
+        default: "access_token"
+      zap-auth-verify-path:
+        description: >-
+          Zasticena putanja za provjeru prijave: bez prijave mora biti odbijena,
+          sa prijavom mora vratiti 2xx. Prazno = bez provjere (ne preporucuje se).
+        type: string
+        default: ""
       # ---------------------------------------------------- quality gate
       enforce-gate:
         description: "Oboriti build ako postoji nalaz visokog rizika ili pao test"
@@ -147,6 +184,11 @@ on:
         description: >-
           Environment varijable za aplikaciju u DAST jobu, jedna po liniji
           (KLJUC=vrijednost). Proslijedjuju se kao docker --env-file.
+        required: false
+      zap-auth-credentials:
+        description: >-
+          Podaci za prijavu testnog korisnika kao JSON objekat, npr.
+          {"username":"tester","password":"..."}. Obavezno za api-auth i full-auth.
         required: false
 
 permissions:
@@ -375,15 +417,24 @@ jobs:
           retention-days: 30
 
   # ----------------------------------------------------------------- DAST: ZAP
+  # Svaki sken iz zap-scans je zaseban job (paralelno), sa svojom, svjezom
+  # instancom aplikacije: aktivni sken upisuje smece u bazu (komentari i
+  # slicno), pa jedan sken ne smije uticati na drugi.
   dast:
-    name: DAST - OWASP ZAP (baseline + API scan)
+    name: DAST - OWASP ZAP ${{ matrix.scan }}
     if: inputs.run-dast
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scan: ${{ fromJSON(inputs.zap-scans) }}
     env:
       ZAP_IMAGE: ${{ inputs.zap-image }}
       ZAP_RULES: ${{ inputs.zap-rules-file }}
+      ZAP_MAX_MINUTES: ${{ inputs.zap-max-minutes }}
       OPENAPI_PATH: ${{ inputs.openapi-path }}
+      REPORTS_DIR: reports
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -431,60 +482,37 @@ jobs:
           HEALTH_PATH: ${{ inputs.health-path }}
         run: bash .devsecops/devsecops-pipeline/scripts/wait-for-app.sh "$APP_URL$HEALTH_PATH" 90 app
 
-      - name: Priprema foldera za izvjestaje
-        run: |
-          mkdir -p reports
-          if [[ -f "$ZAP_RULES" ]]; then cp "$ZAP_RULES" reports/rules.tsv; fi
-          # ZAP u kontejneru radi kao korisnik "zap" i mora moci pisati ovdje.
-          chmod 777 reports
-
-      # ZAP exit kodovi: 0 = ok, 1 = FAIL nalazi, 2 = WARN nalazi, 3 = greska.
-      # Nalazi (1 i 2) NE obaraju job; odluku donosi quality gate u summary
-      # jobu. Kod 3 znaci da sken nije uspio, pa job pada.
-      - name: ZAP Baseline Scan (pasivni)
-        run: |
-          rules=(); [[ -f reports/rules.tsv ]] && rules=(-c rules.tsv)
-          set +e
-          docker run --rm --network host \
-            -v "$PWD/reports:/zap/wrk:rw" \
-            "$ZAP_IMAGE" zap-baseline.py \
-              -t "$APP_URL" "${rules[@]}" \
-              -r zap-baseline.html \
-              -J zap-baseline.json \
-              -w zap-baseline.md
-          code=$?
-          echo "ZAP baseline exit code: $code"
-          [ "$code" -le 2 ] || exit 1
-
-      - name: ZAP API Scan (aktivni, iz OpenAPI specifikacije)
-        if: inputs.openapi-path != ''
-        run: |
-          rules=(); [[ -f reports/rules.tsv ]] && rules=(-c rules.tsv)
-          set +e
-          docker run --rm --network host \
-            -v "$PWD/reports:/zap/wrk:rw" \
-            "$ZAP_IMAGE" zap-api-scan.py \
-              -t "$APP_URL$OPENAPI_PATH" \
-              -f openapi "${rules[@]}" \
-              -r zap-api.html \
-              -J zap-api.json \
-              -w zap-api.md
-          code=$?
-          echo "ZAP API scan exit code: $code"
-          [ "$code" -le 2 ] || exit 1
+      # Za *-auth skenove zap-scan.sh prvo poziva zap-login.py: prijava,
+      # provjera zasticene putanje (bez prijave odbijeno, sa prijavom 2xx),
+      # pa tek onda ZAP sa Authorization/Cookie headerom. Token je maskiran
+      # u logu i ide ZAP-u kroz --env-file, ne kroz komandnu liniju.
+      # Nalazi (ZAP exit 1 i 2) NE obaraju job; odluku donosi quality gate u
+      # summary jobu. Neuspjela prijava ili ZAP greska (exit 3) obaraju job.
+      - name: ZAP ${{ matrix.scan }}
+        env:
+          ZAP_AUTH_CREDENTIALS: ${{ secrets.zap-auth-credentials }}
+          ZAP_AUTH_LOGIN_PATH: ${{ inputs.zap-auth-login-path }}
+          ZAP_AUTH_LOGIN_FORMAT: ${{ inputs.zap-auth-login-format }}
+          ZAP_AUTH_TYPE: ${{ inputs.zap-auth-type }}
+          ZAP_AUTH_TOKEN_FIELD: ${{ inputs.zap-auth-token-field }}
+          ZAP_AUTH_VERIFY_PATH: ${{ inputs.zap-auth-verify-path }}
+          SCAN: ${{ matrix.scan }}
+        run: bash .devsecops/devsecops-pipeline/scripts/zap-scan.sh "$SCAN"
 
       - name: Logovi aplikacije i gasenje
         if: always()
+        env:
+          SCAN: ${{ matrix.scan }}
         run: |
           mkdir -p reports
-          docker logs app > reports/app.log 2>&1 || true
+          docker logs app > "reports/app-$SCAN.log" 2>&1 || true
           docker rm -f app || true
-          rm -f reports/rules.tsv "$RUNNER_TEMP/app.env"
+          rm -f "$RUNNER_TEMP/app.env"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: reports-dast
+          name: reports-dast-${{ matrix.scan }}
           path: reports/
           retention-days: 30
 

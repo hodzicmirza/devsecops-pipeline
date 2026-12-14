@@ -61,6 +61,8 @@ devsecops-pipeline/          PAKET: pomoćni fajlovi koje pipeline koristi
   scripts/
     summarize.py             spaja izvještaje svih alata u jednu tabelu i primjenjuje quality gate
     wait-for-app.sh          čeka da aplikacija počne odgovarati prije DAST skena
+    zap-scan.sh              pokreće jedan ZAP sken (baseline, full, api, api-auth, full-auth)
+    zap-login.py             prijava prije autentificiranog ZAP skena i provjera da prijava radi
     scan-local.sh            isti skenovi kao u CI-u, ali lokalno (za bilo koji projekat)
   templates/
     security.yml             šablon koji se kopira u druge repozitorije
@@ -155,6 +157,11 @@ push / pull request / ručno pokretanje
                    v
           artifact security-reports-all (svi izvještaji na jednom mjestu, 90 dana)
 ```
+
+Job `dast` je zapravo više jobova, po jedan za svaki ZAP sken iz inputa
+`zap-scans`. U demo pozivaocu to su četiri paralelna joba: `DAST - OWASP ZAP
+baseline`, `... full`, `... api` i `... api-auth`. Svaki ima svoju, svježu
+instancu aplikacije (odjeljak 4.5).
 
 ### 3.3 Gdje se vide rezultati
 
@@ -266,7 +273,24 @@ Ako repozitorij nema Dockerfile, image sken se preskače, a fs sken se izvršava
 
 ### 4.5 `dast`: OWASP ZAP protiv pokrenute aplikacije
 
-**Šta radi.**
+**Šta radi.** Input `zap-scans` je lista ZAP skenova. Svaki sken je zaseban
+job (GitHub Actions `matrix`), pa skenovi rade paralelno i svaki ima svoju,
+svježu instancu aplikacije. To je bitno jer aktivni sken upisuje podatke u
+bazu (npr. komentare sa XSS payloadima), a to ne smije uticati na drugi sken.
+
+| Sken | ZAP skripta | Prijava | Šta radi |
+|---|---|---|---|
+| `baseline` | `zap-baseline.py` | ne | spider + pasivna analiza odgovora, bez napada. Nalazi: nedostaje CSP, anti-clickjacking header, kolačić bez flagova |
+| `full` | `zap-full-scan.py` | ne | spider (prati linkove od početne stranice) + aktivni napadi na sve što pronađe. Pokriva HTML dio aplikacije |
+| `api` | `zap-api-scan.py` | ne | čita OpenAPI specifikaciju, pa zna sve endpointe i parametre, i napada svaki: SQL injection, XSS, path traversal i drugi. Primjer: `/search?q='` vraća 500 |
+| `api-auth` | `zap-api-scan.py` | da | isto kao `api`, ali svaki zahtjev nosi token prijavljenog korisnika, pa ZAP prolazi iza `401` i napada zaštićene endpointe |
+| `full-auth` | `zap-full-scan.py` | da | isto kao `full`, sa prijavljenim korisnikom (za aplikacije sa HTML stranicama iza prijave) |
+
+Podrazumijevano je `["baseline","api"]`. Demo pozivalac koristi
+`["baseline","full","api","api-auth"]`. `full-auth` u demo aplikaciji ne
+donosi ništa novo, jer nijedna HTML stranica nije iza prijave.
+
+**Koraci jednog DAST joba.**
 
 1. Build-uje image iz Dockerfilea i pokreće aplikaciju u kontejneru, na
    portu vezanom samo za `127.0.0.1` runnera.
@@ -274,27 +298,78 @@ Ako repozitorij nema Dockerfile, image sken se preskače, a fs sken se izvršava
    proslijeđuju se kao `--env-file`, pa se nikad ne ispisuju u logu.
 2. `wait-for-app.sh` čeka da `health-path` vrati HTTP 200 (najviše 90 s).
    Ako se kontejner ugasi, odmah ispisuje njegove logove.
-3. **ZAP Baseline Scan (pasivni):** ZAP pretražuje stranice (spider) i samo
-   analizira odgovore, bez napada. Nalazi: nedostaje CSP header, nedostaje
-   anti-clickjacking header, kolačići bez flagova.
-4. **ZAP API Scan (aktivni):** ZAP čita OpenAPI specifikaciju
-   (`/openapi.json`), pa zna sve endpointe i parametre, i šalje stvarne
-   napade: SQL injection, XSS, path traversal i druge. Ovaj sken dokazuje da
-   je ranjivost zaista iskoristiva. Primjer: `/search?q='` vraća 500.
-5. Logovi aplikacije se čuvaju (`app.log`), kontejner se gasi.
+3. `zap-scan.sh <sken>` pokreće ZAP. Isti skript koristi i lokalno
+   skeniranje, pa su CI i lokalni sken identični. Aktivni skenovi su
+   ograničeni na `zap-max-minutes` minuta (ZAP opcija
+   `scanner.maxScanDurationInMins`).
+4. Logovi aplikacije se čuvaju (`app-<sken>.log`), kontejner se gasi.
 
-`.zap/rules.tsv` (ako postoji) kaže ZAP-u koja pravila ignorisati (`IGNORE`),
-a koja tretirati kao `FAIL`.
+**Autentificirani sken (`api-auth`, `full-auth`) i provjera prijave.**
+Bez prijave ZAP na zaštićenom endpointu dobija `401` i tu staje: sve iza
+prijave ostaje netestirano. Zato `zap-scan.sh` prije ZAP-a poziva
+`zap-login.py`, koji radi sljedeće:
+
+1. **Prijava.** Šalje `POST zap-auth-login-path` sa podacima iz secreta
+   `zap-auth-credentials` (JSON ili form, prema `zap-auth-login-format`).
+   Za `zap-auth-type: bearer` iz JSON odgovora uzima polje
+   `zap-auth-token-field` i pravi header `Authorization: Bearer <token>`.
+   Za `cookie` uzima kolačiće iz `Set-Cookie` i pravi header `Cookie: ...`.
+2. **Provjera prijave (prije skena).** Na `zap-auth-verify-path` šalje dva
+   zahtjeva: bez prijave mora biti odbijen (401, 403 ili preusmjerenje na
+   prijavu), a sa prijavom mora vratiti 2xx. Ako prijava ne daje pristup,
+   job pada odmah. Bez ove provjere "autentificirani" sken sa pogrešnim
+   tokenom bio bi obični anonimni sken pod pogrešnim imenom, i to bi se
+   vidjelo tek iz izvještaja. Za demo aplikaciju: `/orders/1` bez tokena
+   vraća 401, sa tokenom 200.
+3. **Predaja ZAP-u.** Header se upisuje u privremeni fajl (prava `600`) kao
+   `ZAP_AUTH_HEADER`, `ZAP_AUTH_HEADER_VALUE` i `ZAP_AUTH_HEADER_SITE`, i
+   ZAP ga dobija kroz `docker run --env-file`. ZAP te varijable sam čita i
+   dodaje header na svaki zahtjev, ali samo prema hostu aplikacije
+   (`ZAP_AUTH_HEADER_SITE`), pa token ne odlazi na druge adrese koje se
+   pojave u odgovorima. Token je u GitHub logu maskiran (`::add-mask::`) i
+   ne pojavljuje se ni u komandnoj liniji ni u izvještajima.
+4. **Provjera prijave (poslije skena).** Isti zahtjev se ponavlja sa istim
+   tokenom. Ako više ne prolazi (token istekao, sken pogodio odjavu ili
+   promjenu lozinke), ispisuje se upozorenje: dio skena je možda rađen bez
+   prijave.
+
+Kako se vidi da je ZAP zaista bio prijavljen: uporedite logove aplikacije.
+U `app-api.log` (sken bez prijave) ZAP-ovi zahtjevi na `/orders/{id}`
+dobijaju 401 (lokalno 7 puta). U `app-api-auth.log` nijedan ZAP-ov zahtjev
+ne dobija 401: isti zahtjevi dobijaju 404 (narudžba sa tim brojem ne
+postoji), a do te provjere aplikacija dolazi tek nakon što prihvati token.
+Jedina dva odgovora 401 u tom logu su provjera prijave bez tokena, prije i
+poslije skena.
+
+U demo aplikaciji `api` i `api-auth` daju isti broj nalaza, jer jedini
+zaštićeni endpoint (`/orders/{id}`) nema ranjivost koju ZAP može otkriti
+napadom (njegova ranjivost je IDOR, vidi ispod). U aplikaciji sa više
+zaštićenih endpointa razlika je velika: sve iza prijave inače ostaje
+netestirano.
+
+**Šta ni autentificirani sken ne hvata.** IDOR (V9): korisnik `alice` čita
+narudžbu korisnika `bob`. ZAP je prijavljen kao jedan korisnik i ne zna čija
+je koja narudžba, pa ne može zaključiti da odgovor ne bi smio biti 200. To
+hvata samo test `test_idor_other_users_order_is_hidden`, koji koristi dva
+korisnika. Ovo je dobar primjer granice automatskih alata.
+
+**Pravila.** `.zap/rules.tsv` (ako postoji) kaže ZAP-u koja pravila
+ignorisati (`IGNORE`), a koja tretirati kao `FAIL`.
 
 **ZAP exit kodovi.** 0 = nema nalaza, 1 = ima FAIL nalaza, 2 = ima WARN
 nalaza, 3 = greška u skenu. Kodovi 1 i 2 ne obaraju job, jer odluku o
-nalazima donosi quality gate. Kod 3 obara job, jer sken nije uspio.
+nalazima donosi quality gate. Kod 3, neuspjela prijava ili provjera prijave
+obaraju job, jer sken nije urađen kako treba.
 
-**Izlaz.** `zap-baseline.html/.json/.md`, `zap-api.html/.json/.md`, `app.log`.
-HTML izvještaji su najčitljiviji za izvještaj na predmetu.
+**Izlaz.** Za svaki sken `zap-<sken>.html/.json/.md` i `app-<sken>.log`, u
+artifactu `reports-dast-<sken>`. HTML izvještaji su najčitljiviji za
+izvještaj na predmetu.
 
-**Inputi.** `run-dast`, `app-port`, `health-path`, `openapi-path` (prazno =
-samo baseline), `zap-rules-file`, `zap-image`, secret `app-env`.
+**Inputi.** `run-dast`, `app-port`, `health-path`, `openapi-path`,
+`zap-scans`, `zap-max-minutes`, `zap-rules-file`, `zap-image`,
+`zap-auth-login-path`, `zap-auth-login-format`, `zap-auth-type`,
+`zap-auth-token-field`, `zap-auth-verify-path`; secreti `app-env` i
+`zap-auth-credentials`.
 
 ### 4.6 `summary`: sažetak i quality gate
 
@@ -308,7 +383,7 @@ formata na jednu skalu (visok / srednji / nizak):
 | Format | Alati | Kako se određuje ozbiljnost |
 |---|---|---|
 | SARIF | Semgrep, CodeQL, Trivy | `security-severity` (CVSS broj): 7.0 i više = visok, 4.0 do 7.0 = srednji, ispod 4.0 = nizak. Bez broja se koristi SARIF `level`: error = visok, warning = srednji, note = nizak |
-| ZAP JSON | ZAP baseline i API | `riskcode`: 3 = visok, 2 = srednji, 1 = nizak, 0 (info) se ne broji |
+| ZAP JSON | svi ZAP skenovi (svaki je svoj red u tabeli) | `riskcode`: 3 = visok, 2 = srednji, 1 = nizak, 0 (info) se ne broji |
 | JUnit XML | pytest | broj testova i broj palih testova |
 
 Rezultat se upisuje u `reports/SUMMARY.md` i u `$GITHUB_STEP_SUMMARY`, pa se
@@ -366,6 +441,7 @@ digest su otisak sadržaja i ne mogu se promijeniti.
 | Najmanje potrebne dozvole: `contents: read`, a `security-events: write` samo za jobove koji šalju SARIF | `permissions:` | zloupotrebu tokena |
 | download-artifact v8 provjerava hash svakog artifacta | `summary` job | podmetnut izvještaj između jobova |
 | Tajne aplikacije idu kroz `--env-file` van radnog foldera | `dast` job | curenje tajni u log ili u artifact |
+| Token za ZAP prijavu: maskiran u logu, ZAP ga dobija kroz `--env-file`, a header se šalje samo hostu aplikacije (`ZAP_AUTH_HEADER_SITE`) | `zap-scan.sh`, `zap-login.py` | curenje tokena u log, izvještaj ili prema trećem hostu na koji aplikacija upućuje |
 | Skripte pipelinea se preuzimaju tačno sa commita sa kojeg je workflow učitan | `summary`, `dast` | da workflow jedne verzije pokrene skripte druge verzije |
 | Dependabot otvara PR za nove verzije akcija i baznog imagea | `.github/dependabot.yml` | zastarjele pinove sa poznatim ranjivostima |
 
@@ -412,7 +488,7 @@ workflowa nema ničeg specifičnog za demo aplikaciju.
 
 Problem: kada repozitorij B pozove workflow iz repozitorija A, korak
 `actions/checkout` preuzima repozitorij **B** (pozivaoca), a ne A. Skripte
-`summarize.py` i `wait-for-app.sh` su u A.
+`summarize.py`, `wait-for-app.sh`, `zap-scan.sh` i `zap-login.py` su u A.
 
 Rješenje: jobovi `dast` i `summary` preuzimaju repozitorij pipelinea drugi
 put, u folder `.devsecops/`:
@@ -445,10 +521,21 @@ jobs:
       app-port: 8000
       health-path: /health
       openapi-path: /openapi.json
+      zap-scans: '["baseline","full","api","api-auth"]'
+      zap-auth-login-path: /login
+      zap-auth-type: bearer
+      zap-auth-token-field: access_token
+      zap-auth-verify-path: /orders/1
       enforce-gate: ${{ inputs.enforce_gate || vars.SECURITY_GATE == 'true' }}
     secrets:
       app-env: JWT_SECRET=${{ secrets.JWT_SECRET || 'ci-only-test-secret' }}
+      zap-auth-credentials: ${{ secrets.ZAP_AUTH_CREDENTIALS || '{"username":"alice","password":"alice123"}' }}
 ```
+
+`alice` / `alice123` je testni nalog iz seed podataka demo aplikacije
+(`app/db.py`), pa ga nije potrebno skrivati. Ako se postavi repo secret
+`ZAP_AUTH_CREDENTIALS`, koristi se on. U pravom projektu podaci za prijavu
+uvijek idu kroz secret, i to za poseban testni nalog, nikad za pravog korisnika.
 
 Putanja `./` znači "isti repozitorij, isti commit". Svaka izmjena pipelinea
 se zato testira na demo aplikaciji u istom pull requestu.
@@ -488,6 +575,7 @@ jobs:
       functional-test-args: ""
       security-test-args: ""
       openapi-path: ""
+      zap-scans: '["baseline","full"]'   # bez OpenAPI-ja nema api skena
 ```
 
 Pozivalac mora dati `security-events: write`, jer pozvani workflow ne može
@@ -515,8 +603,15 @@ dobiti više prava nego što mu pozivalac da.
 | `run-dast` | boolean | `true` | pokrenuti ZAP |
 | `app-port` | number | `8000` | port aplikacije u kontejneru |
 | `health-path` | string | `/health` | putanja koja vraća 200 kad je aplikacija spremna |
-| `openapi-path` | string | `/openapi.json` | OpenAPI specifikacija za aktivni sken; prazno = samo baseline |
+| `openapi-path` | string | `/openapi.json` | OpenAPI specifikacija; treba za `api` i `api-auth` |
+| `zap-scans` | string (JSON lista) | `["baseline","api"]` | koji ZAP skenovi se pokreću, svaki u svom jobu: `baseline`, `full`, `api`, `api-auth`, `full-auth` |
+| `zap-max-minutes` | number | `10` | najduže trajanje aktivnog dijela jednog skena |
 | `zap-rules-file` | string | `.zap/rules.tsv` | ZAP pravila; koriste se ako fajl postoji |
+| `zap-auth-login-path` | string | `/login` | putanja na koju se šalje POST za prijavu |
+| `zap-auth-login-format` | string | `json` | `json` ili `form` (kako se šalju podaci za prijavu) |
+| `zap-auth-type` | string | `bearer` | `bearer` (token iz JSON odgovora ide u `Authorization`) ili `cookie` (kolačići iz `Set-Cookie`) |
+| `zap-auth-token-field` | string | `access_token` | polje sa tokenom u JSON odgovoru; tačka za ugniježđeno (`data.token`) |
+| `zap-auth-verify-path` | string | prazno | zaštićena putanja: bez prijave mora biti odbijena, sa prijavom 2xx. Toplo preporučeno |
 | `enforce-gate` | boolean | `false` | uključiti quality gate |
 | `semgrep-image` | string | pinan digest | verzija Semgrepa |
 | `trivy-image` | string | pinan digest | verzija Trivyja |
@@ -525,6 +620,7 @@ dobiti više prava nego što mu pozivalac da.
 | Secret | Opis |
 |---|---|
 | `app-env` | environment varijable aplikacije u DAST jobu, jedna po liniji (`KLJUC=vrijednost`) |
+| `zap-auth-credentials` | podaci za prijavu testnog korisnika kao JSON objekat, npr. `{"username":"tester","password":"..."}`; obavezno za `api-auth` i `full-auth` |
 
 ### 8.4 Projekti koji nisu u Pythonu
 
@@ -601,7 +697,25 @@ SEMGREP_CONFIGS="p/owasp-top-ten p/javascript" OPENAPI_PATH="" APP_PORT=3000 \
 
 Podesive varijable su opisane na vrhu skripte (`SEMGREP_CONFIGS`,
 `SEMGREP_TARGETS`, `DOCKERFILE`, `APP_PORT`, `HEALTH_PATH`, `OPENAPI_PATH`,
-`ZAP_RULES`, `APP_ENV_FILE`, `SECURITY_GATE`).
+`ZAP_SCANS`, `ZAP_MAX_MINUTES`, `ZAP_RULES`, `ZAP_AUTH_*`, `APP_ENV_FILE`,
+`SECURITY_GATE`).
+
+Lokalno se podrazumijevano pokreću ZAP skenovi `baseline full api api-auth`,
+jedan za drugim, svaki sa svježim kontejnerom. `api-auth` se preskače ako
+podaci za prijavu nisu zadani. Za demo aplikaciju:
+
+```bash
+ZAP_AUTH_CREDENTIALS='{"username":"alice","password":"alice123"}' \
+  bash devsecops-pipeline/scripts/scan-local.sh dast
+```
+
+Samo jedan sken, kraće:
+
+```bash
+ZAP_SCANS="api-auth" ZAP_MAX_MINUTES=5 \
+  ZAP_AUTH_CREDENTIALS='{"username":"alice","password":"alice123"}' \
+  bash devsecops-pipeline/scripts/scan-local.sh dast
+```
 
 Razlike u odnosu na CI:
 
@@ -728,6 +842,13 @@ Testovi: funkcionalni 13 od 13 prolaze, sigurnosni 9 od 9 padaju.
 | DAST: "Kontejner se ugasio prije nego što je aplikacija proradila" | aplikacija se ne pokreće; log je ispisan odmah ispod poruke (najčešće nedostaje varijabla u `app-env`) |
 | DAST: timeout nakon 90 s | pogrešan `app-port` ili `health-path` |
 | ZAP job pada sa exit code 3 | ZAP nije uspio skenirati (npr. `openapi-path` ne vraća validan OpenAPI) |
+| `sken 'api' trazi openapi-path` | u `zap-scans` je `api` ili `api-auth`, a `openapi-path` je prazan. Uklonite te skenove ili zadajte putanju |
+| `ZAP_AUTH_CREDENTIALS nije postavljen` | u `zap-scans` je `*-auth` sken, a secret `zap-auth-credentials` nije proslijeđen |
+| `POST /login je vratio HTTP 401` | pogrešno korisničko ime ili lozinka u `zap-auth-credentials`, ili pogrešan `zap-auth-login-format` |
+| `U odgovoru ... nema polja 'access_token'` | aplikacija vraća token pod drugim imenom; podesite `zap-auth-token-field` |
+| `... sa prijavom vraca HTTP 401, a ocekuje se 2xx` | prijava prolazi, ali token ne daje pristup; najčešće pogrešan `zap-auth-type` ili aplikacija traži drugi header |
+| Upozorenje `... je dostupan i BEZ prijave` | `zap-auth-verify-path` nije zaštićena putanja, pa ne dokazuje ništa; izaberite putanju koja bez prijave vraća 401/403 |
+| Upozorenje nakon skena `Sesija je vjerovatno istekla` | token je istekao ili je aktivni sken pogodio odjavu; dio skena je možda rađen bez prijave. Povećajte trajanje tokena za testni nalog ili smanjite `zap-max-minutes` |
 | Lokalno: ZAP ne može doći do aplikacije na macOS/Windows | Docker Desktop; skripta tada sama koristi `host.docker.internal` |
 | Lokalno: stari izvještaji pripadaju root korisniku | nastali su sa starijom verzijom skripte; obrišite `reports/` (`rm -rf reports`) |
 | Upozorenje "Process completed with exit code 1" u `tests` jobu | očekivano: to su sigurnosni testovi koji namjerno padaju na ranjivoj verziji |

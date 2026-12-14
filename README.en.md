@@ -69,6 +69,8 @@ devsecops-pipeline/          PACKAGE: helper files used by the pipeline
   scripts/
     summarize.py             merges all tool reports into one table and applies the quality gate
     wait-for-app.sh          waits until the application responds before the DAST scan
+    zap-scan.sh              runs one ZAP scan (baseline, full, api, api-auth, full-auth)
+    zap-login.py             logs in before an authenticated ZAP scan and checks that the login works
     scan-local.sh            the same scans as in CI, run locally (for any project)
   templates/
     security.yml             template to copy into other repositories
@@ -163,6 +165,11 @@ push / pull request / manual run
                    v
           artifact security-reports-all (all reports in one place, 90 days)
 ```
+
+The `dast` job is really several jobs, one for each ZAP scan in the
+`zap-scans` input. In the demo caller these are four parallel jobs:
+`DAST - OWASP ZAP baseline`, `... full`, `... api` and `... api-auth`. Each
+gets its own fresh instance of the application (section 4.5).
 
 ### 3.3 Where the results appear
 
@@ -281,35 +288,110 @@ scan still runs.
 
 ### 4.5 `dast`: OWASP ZAP against the running application
 
-**What it does.**
+**What it does.** The `zap-scans` input is a list of ZAP scans. Each scan is
+its own job (a GitHub Actions `matrix`), so the scans run in parallel and
+each gets its own fresh instance of the application. This matters because an
+active scan writes data into the database (for example comments containing
+XSS payloads), and that must not affect another scan.
+
+| Scan | ZAP script | Logged in | What it does |
+|---|---|---|---|
+| `baseline` | `zap-baseline.py` | no | spider + passive analysis of responses, no attacks. Findings: missing CSP, missing anti-clickjacking header, cookie without flags |
+| `full` | `zap-full-scan.py` | no | spider (follows links from the home page) + active attacks on everything it finds. Covers the HTML part of the application |
+| `api` | `zap-api-scan.py` | no | reads the OpenAPI specification, so it knows every endpoint and parameter, and attacks each one: SQL injection, XSS, path traversal and others. Example: `/search?q='` returns 500 |
+| `api-auth` | `zap-api-scan.py` | yes | same as `api`, but every request carries a logged-in user's token, so ZAP gets past `401` and attacks the protected endpoints |
+| `full-auth` | `zap-full-scan.py` | yes | same as `full`, with a logged-in user (for applications with HTML pages behind a login) |
+
+The default is `["baseline","api"]`. The demo caller uses
+`["baseline","full","api","api-auth"]`. `full-auth` adds nothing for the
+demo application, because none of its HTML pages is behind a login.
+
+**Steps of one DAST job.**
 
 1. Builds the image from the Dockerfile and starts the application in a
-   container, on a port bound only to the runner's `127.0.0.1`. The
-   application's environment variables come from the `app-env` secret and are
-   passed as `--env-file`, so they never appear in the log.
-2. `wait-for-app.sh` waits until `health-path` returns HTTP 200 (at most
-   90 s). If the container exits, it prints the container logs right away.
-3. **ZAP Baseline Scan (passive):** ZAP crawls the pages (spider) and only
-   analyzes the responses, without attacking. Findings: missing CSP header,
-   missing anti-clickjacking header, cookies without flags.
-4. **ZAP API Scan (active):** ZAP reads the OpenAPI specification
-   (`/openapi.json`), so it knows every endpoint and parameter, and sends real
-   attacks: SQL injection, XSS, path traversal and others. This scan proves a
-   vulnerability is actually exploitable. Example: `/search?q='` returns 500.
-5. The application logs are kept (`app.log`) and the container is removed.
+   container, on a port bound only to the runner's `127.0.0.1`.
+   The application's environment variables come from the `app-env` secret
+   and are passed as `--env-file`, so they are never printed to the log.
+2. `wait-for-app.sh` waits for `health-path` to return HTTP 200 (at most
+   90 s). If the container exits, it prints its logs right away.
+3. `zap-scan.sh <scan>` runs ZAP. Local scanning uses the same script, so
+   the CI scan and the local scan are identical. Active scans are limited
+   to `zap-max-minutes` minutes (the ZAP option
+   `scanner.maxScanDurationInMins`).
+4. The application logs are kept (`app-<scan>.log`) and the container is
+   removed.
 
-`.zap/rules.tsv` (if present) tells ZAP which rules to ignore (`IGNORE`) and
-which to treat as `FAIL`.
+**Authenticated scan (`api-auth`, `full-auth`) and login verification.**
+Without a login, ZAP gets `401` on a protected endpoint and stops there:
+everything behind the login stays untested. So before ZAP runs,
+`zap-scan.sh` calls `zap-login.py`, which does the following:
+
+1. **Login.** Sends `POST zap-auth-login-path` with the data from the
+   `zap-auth-credentials` secret (JSON or form, according to
+   `zap-auth-login-format`). For `zap-auth-type: bearer` it takes the
+   `zap-auth-token-field` field from the JSON response and builds the header
+   `Authorization: Bearer <token>`. For `cookie` it takes the cookies from
+   `Set-Cookie` and builds the header `Cookie: ...`.
+2. **Login check (before the scan).** It sends two requests to
+   `zap-auth-verify-path`: without the login it must be rejected (401, 403
+   or a redirect to the login page), with the login it must return 2xx. If
+   the login does not grant access, the job fails immediately. Without this
+   check, an "authenticated" scan with a wrong token would be an ordinary
+   anonymous scan under the wrong name, and you would only notice it in the
+   report. For the demo application: `/orders/1` returns 401 without a token
+   and 200 with one.
+3. **Handing it to ZAP.** The header is written to a temporary file
+   (permissions `600`) as `ZAP_AUTH_HEADER`, `ZAP_AUTH_HEADER_VALUE` and
+   `ZAP_AUTH_HEADER_SITE`, and ZAP receives it through
+   `docker run --env-file`. ZAP reads these variables itself and adds the
+   header to every request, but only to the application's host
+   (`ZAP_AUTH_HEADER_SITE`), so the token is not sent to other addresses
+   that appear in responses. The token is masked in the GitHub log
+   (`::add-mask::`) and appears neither on the command line nor in the
+   reports.
+4. **Login check (after the scan).** The same request is repeated with the
+   same token. If it no longer works (token expired, the scan hit a logout
+   or a password change), a warning is printed: part of the scan may have
+   run without the login.
+
+How you can see that ZAP really was logged in: compare the application
+logs. In `app-api.log` (scan without login), ZAP's requests to
+`/orders/{id}` get 401 (7 times locally). In `app-api-auth.log`, none of
+ZAP's requests gets 401: the same requests get 404 (no order with that
+number exists), and the application only reaches that check after it has
+accepted the token. The only two 401 responses in that log are the login
+check without a token, before and after the scan.
+
+In the demo application `api` and `api-auth` produce the same number of
+findings, because the only protected endpoint (`/orders/{id}`) has no
+vulnerability that ZAP can find by attacking it (its vulnerability is IDOR,
+see below). In an application with more protected endpoints the difference
+is large: everything behind the login otherwise stays untested.
+
+**What even the authenticated scan does not catch.** IDOR (V9): user
+`alice` reads user `bob`'s order. ZAP is logged in as one user and does not
+know who owns which order, so it cannot conclude that the response should
+not be 200. Only the test `test_idor_other_users_order_is_hidden`, which
+uses two users, catches it. This is a good example of the limits of
+automated tools.
+
+**Rules.** `.zap/rules.tsv` (if present) tells ZAP which rules to ignore
+(`IGNORE`) and which to treat as `FAIL`.
 
 **ZAP exit codes.** 0 = no findings, 1 = FAIL findings, 2 = WARN findings,
 3 = scan error. Codes 1 and 2 do not fail the job, because the quality gate
-decides about findings. Code 3 fails the job, because the scan did not work.
+decides about findings. Code 3, a failed login or a failed login check fail
+the job, because the scan was not done properly.
 
-**Output.** `zap-baseline.html/.json/.md`, `zap-api.html/.json/.md`, `app.log`.
-The HTML reports are the most readable for a course report.
+**Output.** For each scan `zap-<scan>.html/.json/.md` and `app-<scan>.log`,
+in the artifact `reports-dast-<scan>`. The HTML reports are the most
+readable for the course report.
 
-**Inputs.** `run-dast`, `app-port`, `health-path`, `openapi-path` (empty =
-baseline only), `zap-rules-file`, `zap-image`, secret `app-env`.
+**Inputs.** `run-dast`, `app-port`, `health-path`, `openapi-path`,
+`zap-scans`, `zap-max-minutes`, `zap-rules-file`, `zap-image`,
+`zap-auth-login-path`, `zap-auth-login-format`, `zap-auth-type`,
+`zap-auth-token-field`, `zap-auth-verify-path`; secrets `app-env` and
+`zap-auth-credentials`.
 
 ### 4.6 `summary`: summary and quality gate
 
@@ -323,7 +405,7 @@ formats onto one scale (high / medium / low):
 | Format | Tools | How severity is determined |
 |---|---|---|
 | SARIF | Semgrep, CodeQL, Trivy | `security-severity` (CVSS score): 7.0 or more = high, 4.0 to 7.0 = medium, below 4.0 = low. Without a score the SARIF `level` is used: error = high, warning = medium, note = low |
-| ZAP JSON | ZAP baseline and API | `riskcode`: 3 = high, 2 = medium, 1 = low, 0 (info) is not counted |
+| ZAP JSON | all ZAP scans (each one is its own row in the table) | `riskcode`: 3 = high, 2 = medium, 1 = low, 0 (info) is not counted |
 | JUnit XML | pytest | number of tests and number of failed tests |
 
 The result is written to `reports/SUMMARY.md` and to `$GITHUB_STEP_SUMMARY`,
@@ -380,6 +462,7 @@ SHA or an image digest is a fingerprint of the content and cannot change.
 | Least privilege: `contents: read`, and `security-events: write` only for jobs that upload SARIF | `permissions:` | token misuse |
 | download-artifact v8 verifies the hash of every artifact | `summary` job | a report swapped between jobs |
 | Application secrets go through `--env-file` outside the working folder | `dast` job | secrets leaking into the log or an artifact |
+| The ZAP login token is masked in the log, reaches ZAP through `--env-file`, and the header is sent only to the application's host (`ZAP_AUTH_HEADER_SITE`) | `zap-scan.sh`, `zap-login.py` | the token leaking into the log, a report, or to a third-party host the application links to |
 | Pipeline scripts are fetched from exactly the commit the workflow was loaded from | `summary`, `dast` | a workflow of one version running scripts of another |
 | Dependabot opens PRs for new versions of actions and the base image | `.github/dependabot.yml` | stale pins with known vulnerabilities |
 
@@ -427,7 +510,7 @@ the workflow is specific to the demo application.
 
 Problem: when repository B calls a workflow from repository A, the
 `actions/checkout` step checks out repository **B** (the caller), not A. The
-scripts `summarize.py` and `wait-for-app.sh` live in A.
+scripts `summarize.py`, `wait-for-app.sh`, `zap-scan.sh` and `zap-login.py` live in A.
 
 Solution: the `dast` and `summary` jobs check out the pipeline repository a
 second time, into the `.devsecops/` folder:
@@ -462,10 +545,22 @@ jobs:
       app-port: 8000
       health-path: /health
       openapi-path: /openapi.json
+      zap-scans: '["baseline","full","api","api-auth"]'
+      zap-auth-login-path: /login
+      zap-auth-type: bearer
+      zap-auth-token-field: access_token
+      zap-auth-verify-path: /orders/1
       enforce-gate: ${{ inputs.enforce_gate || vars.SECURITY_GATE == 'true' }}
     secrets:
       app-env: JWT_SECRET=${{ secrets.JWT_SECRET || 'ci-only-test-secret' }}
+      zap-auth-credentials: ${{ secrets.ZAP_AUTH_CREDENTIALS || '{"username":"alice","password":"alice123"}' }}
 ```
+
+`alice` / `alice123` is a test account from the demo application's seed data
+(`app/db.py`), so it does not need to be hidden. If the repository secret
+`ZAP_AUTH_CREDENTIALS` is set, it is used instead. In a real project the
+login data always goes through a secret, and always for a dedicated test
+account, never for a real user.
 
 The `./` path means "same repository, same commit". Every change to the
 pipeline is therefore tested against the demo application in the same pull
@@ -506,6 +601,7 @@ jobs:
       functional-test-args: ""
       security-test-args: ""
       openapi-path: ""
+      zap-scans: '["baseline","full"]'   # no OpenAPI, so no api scan
 ```
 
 The caller must grant `security-events: write`, because a called workflow
@@ -533,8 +629,15 @@ cannot get more permissions than its caller gives it.
 | `run-dast` | boolean | `true` | run ZAP |
 | `app-port` | number | `8000` | application port inside the container |
 | `health-path` | string | `/health` | path that returns 200 when the app is ready |
-| `openapi-path` | string | `/openapi.json` | OpenAPI specification for the active scan; empty = baseline only |
+| `openapi-path` | string | `/openapi.json` | OpenAPI specification; needed for `api` and `api-auth` |
+| `zap-scans` | string (JSON list) | `["baseline","api"]` | which ZAP scans run, each in its own job: `baseline`, `full`, `api`, `api-auth`, `full-auth` |
+| `zap-max-minutes` | number | `10` | maximum duration of the active part of one scan |
 | `zap-rules-file` | string | `.zap/rules.tsv` | ZAP rules; used if the file exists |
+| `zap-auth-login-path` | string | `/login` | path that receives the login POST |
+| `zap-auth-login-format` | string | `json` | `json` or `form` (how the login data is sent) |
+| `zap-auth-type` | string | `bearer` | `bearer` (token from the JSON response goes into `Authorization`) or `cookie` (cookies from `Set-Cookie`) |
+| `zap-auth-token-field` | string | `access_token` | field holding the token in the JSON response; dots for nesting (`data.token`) |
+| `zap-auth-verify-path` | string | empty | a protected path: must be rejected without login and return 2xx with it. Strongly recommended |
 | `enforce-gate` | boolean | `false` | turn the quality gate on |
 | `semgrep-image` | string | pinned digest | Semgrep version |
 | `trivy-image` | string | pinned digest | Trivy version |
@@ -543,6 +646,7 @@ cannot get more permissions than its caller gives it.
 | Secret | Description |
 |---|---|
 | `app-env` | application environment variables for the DAST job, one per line (`KEY=value`) |
+| `zap-auth-credentials` | login data for the test user as a JSON object, for example `{"username":"tester","password":"..."}`; required for `api-auth` and `full-auth` |
 
 ### 8.4 Projects not written in Python
 
@@ -621,7 +725,25 @@ SEMGREP_CONFIGS="p/owasp-top-ten p/javascript" OPENAPI_PATH="" APP_PORT=3000 \
 
 The configurable variables are described at the top of the script
 (`SEMGREP_CONFIGS`, `SEMGREP_TARGETS`, `DOCKERFILE`, `APP_PORT`,
-`HEALTH_PATH`, `OPENAPI_PATH`, `ZAP_RULES`, `APP_ENV_FILE`, `SECURITY_GATE`).
+`HEALTH_PATH`, `OPENAPI_PATH`, `ZAP_SCANS`, `ZAP_MAX_MINUTES`, `ZAP_RULES`,
+`ZAP_AUTH_*`, `APP_ENV_FILE`, `SECURITY_GATE`).
+
+Locally, the ZAP scans `baseline full api api-auth` run by default, one
+after another, each with a fresh container. `api-auth` is skipped if no
+login data is given. For the demo application:
+
+```bash
+ZAP_AUTH_CREDENTIALS='{"username":"alice","password":"alice123"}' \
+  bash devsecops-pipeline/scripts/scan-local.sh dast
+```
+
+Just one scan, shorter:
+
+```bash
+ZAP_SCANS="api-auth" ZAP_MAX_MINUTES=5 \
+  ZAP_AUTH_CREDENTIALS='{"username":"alice","password":"alice123"}' \
+  bash devsecops-pipeline/scripts/scan-local.sh dast
+```
 
 Differences from CI:
 
@@ -753,6 +875,13 @@ What each tool caught:
 | DAST: "Kontejner ... se ugasio prije nego sto je aplikacija proradila" (the container exited before the app started) | the application does not start; its log is printed right below the message (most often a variable is missing from `app-env`) |
 | DAST: timeout after 90 s | wrong `app-port` or `health-path` |
 | The ZAP job fails with exit code 3 | ZAP could not scan (for example, `openapi-path` does not return a valid OpenAPI document) |
+| `sken 'api' trazi openapi-path` (scan 'api' needs openapi-path) | `zap-scans` contains `api` or `api-auth`, but `openapi-path` is empty. Remove those scans or set the path |
+| `ZAP_AUTH_CREDENTIALS nije postavljen` (not set) | `zap-scans` contains an `*-auth` scan, but the `zap-auth-credentials` secret is not passed |
+| `POST /login je vratio HTTP 401` (returned HTTP 401) | wrong username or password in `zap-auth-credentials`, or the wrong `zap-auth-login-format` |
+| `U odgovoru ... nema polja 'access_token'` (no 'access_token' field in the response) | the application returns the token under another name; set `zap-auth-token-field` |
+| `... sa prijavom vraca HTTP 401, a ocekuje se 2xx` (returns 401 with login, 2xx expected) | the login works, but the token does not grant access; usually the wrong `zap-auth-type`, or the application expects a different header |
+| Warning `... je dostupan i BEZ prijave` (reachable WITHOUT login) | `zap-auth-verify-path` is not a protected path, so it proves nothing; pick a path that returns 401/403 without a login |
+| Warning after the scan `Sesija je vjerovatno istekla` (session probably expired) | the token expired or the active scan hit a logout; part of the scan may have run without the login. Extend the token lifetime for the test account or lower `zap-max-minutes` |
 | Locally: ZAP cannot reach the app on macOS/Windows | Docker Desktop; the script then uses `host.docker.internal` automatically |
 | Locally: old reports are owned by root | they come from an older version of the script; delete `reports/` (`rm -rf reports`) |
 | Warning "Process completed with exit code 1" in the `tests` job | expected: these are the security tests that deliberately fail on the vulnerable version |

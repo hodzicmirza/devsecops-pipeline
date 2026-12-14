@@ -47,11 +47,25 @@ jobs:
       run-dast: true
       app-port: 8000
       health-path: /health
-      openapi-path: ""          # npr. /openapi.json za aktivni API scan
+      openapi-path: ""          # npr. /openapi.json (treba za api i api-auth)
+
+      # ZAP skenovi, svaki u svom jobu: baseline, full, api, api-auth, full-auth.
+      # api/api-auth traze openapi-path; *-auth traze secret zap-auth-credentials.
+      zap-scans: '["baseline","full"]'
+      zap-max-minutes: 10
+
+      # Prijava za *-auth skenove (otkomentarisati po potrebi):
+      # zap-auth-login-path: /login
+      # zap-auth-login-format: json      # ili form
+      # zap-auth-type: bearer            # ili cookie
+      # zap-auth-token-field: access_token
+      # zap-auth-verify-path: /api/me    # zasticena putanja: bez prijave 401/403, sa prijavom 200
 
       enforce-gate: ${{ vars.SECURITY_GATE == 'true' }}
-    # Ako aplikacija treba environment varijable (jedna po liniji):
+    # Ako aplikacija treba environment varijable (jedna po liniji) i/ili
+    # testni korisnik za autentificirani ZAP sken:
     # secrets:
     #   app-env: |
     #     DATABASE_URL=${{ secrets.DATABASE_URL }}
     #     SECRET_KEY=${{ secrets.SECRET_KEY }}
+    #   zap-auth-credentials: ${{ secrets.ZAP_AUTH_CREDENTIALS }}   # {"username":"...","password":"..."}

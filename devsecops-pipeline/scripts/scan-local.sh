@@ -18,8 +18,14 @@
 #   DOCKERFILE        Dockerfile
 #   APP_PORT          8000
 #   HEALTH_PATH       /health
-#   OPENAPI_PATH      /openapi.json (prazno = samo ZAP baseline)
+#   OPENAPI_PATH      /openapi.json (treba za api i api-auth)
+#   ZAP_SCANS         "baseline full api api-auth" (lista, vidi zap-scan.sh)
+#   ZAP_MAX_MINUTES   10 (gornja granica aktivnog dijela jednog skena)
 #   ZAP_RULES         .zap/rules.tsv (koristi se ako postoji)
+#   ZAP_AUTH_CREDENTIALS  JSON za prijavu, npr. '{"username":"alice","password":"alice123"}'
+#                     (bez njega se *-auth skenovi preskacu)
+#   ZAP_AUTH_LOGIN_PATH /login, ZAP_AUTH_LOGIN_FORMAT json, ZAP_AUTH_TYPE bearer,
+#   ZAP_AUTH_TOKEN_FIELD access_token, ZAP_AUTH_VERIFY_PATH /orders/1
 #   APP_ENV_FILE      fajl sa KLJUC=vrijednost za aplikaciju (opcionalno)
 #   SECURITY_GATE     false
 #
@@ -44,6 +50,13 @@ APP_URL="http://localhost:${APP_PORT}"
 HEALTH_PATH="${HEALTH_PATH:-/health}"
 OPENAPI_PATH="${OPENAPI_PATH-/openapi.json}"
 ZAP_RULES="${ZAP_RULES:-.zap/rules.tsv}"
+ZAP_SCANS="${ZAP_SCANS:-baseline full api api-auth}"
+ZAP_MAX_MINUTES="${ZAP_MAX_MINUTES:-10}"
+ZAP_AUTH_LOGIN_PATH="${ZAP_AUTH_LOGIN_PATH:-/login}"
+ZAP_AUTH_LOGIN_FORMAT="${ZAP_AUTH_LOGIN_FORMAT:-json}"
+ZAP_AUTH_TYPE="${ZAP_AUTH_TYPE:-bearer}"
+ZAP_AUTH_TOKEN_FIELD="${ZAP_AUTH_TOKEN_FIELD:-access_token}"
+ZAP_AUTH_VERIFY_PATH="${ZAP_AUTH_VERIFY_PATH-/orders/1}"
 STEP="${1:-all}"
 
 mkdir -p reports
@@ -107,49 +120,46 @@ run_trivy() {
     -R "$(id -u):$(id -g)" /reports
 }
 
-run_dast() {
-  echo "==> DAST: OWASP ZAP"
-  if [[ ! -f "$DOCKERFILE" ]]; then
-    echo "Nema $DOCKERFILE, preskacem DAST."
-    return 0
-  fi
-  docker build -f "$DOCKERFILE" -t "$APP_IMAGE" .
+start_app() {
   docker rm -f devsecops-app >/dev/null 2>&1 || true
   local env_args=(-e "JWT_SECRET=${JWT_SECRET:-lokalni-test-kljuc}")
   [[ -n "${APP_ENV_FILE:-}" ]] && env_args=(--env-file "$APP_ENV_FILE")
   docker run -d --name devsecops-app -p "127.0.0.1:${APP_PORT}:${APP_PORT}" \
     "${env_args[@]}" "$APP_IMAGE" >/dev/null
-  trap 'docker logs devsecops-app > reports/app.log 2>&1 || true; docker rm -f devsecops-app >/dev/null 2>&1 || true' RETURN
-
   bash "$SCRIPT_DIR/wait-for-app.sh" "$APP_URL$HEALTH_PATH" 90 devsecops-app
-  local rules=()
-  if [[ -f "$ZAP_RULES" ]]; then
-    cp "$ZAP_RULES" reports/rules.tsv
-    rules=(-c rules.tsv)
-  fi
-  chmod 777 reports
+}
 
-  # Na Linuxu --network host radi direktno. Na Docker Desktopu (Windows/Mac)
-  # host mreza ne radi isto, pa ZAP gadja host.docker.internal.
-  local net=(--network host) target="$APP_URL"
-  if [[ "$(uname -s)" != "Linux" ]]; then
-    net=(--add-host host.docker.internal:host-gateway)
-    target="${APP_URL/localhost/host.docker.internal}"
-  fi
+stop_app() {
+  docker logs devsecops-app > "reports/app-$1.log" 2>&1 || true
+  docker rm -f devsecops-app >/dev/null 2>&1 || true
+}
 
-  set +e
-  docker run --rm "${net[@]}" -v "$PROJECT_DIR/reports:/zap/wrk:rw" "$ZAP_IMAGE" \
-    zap-baseline.py -t "$target" "${rules[@]}" \
-    -r zap-baseline.html -J zap-baseline.json -w zap-baseline.md
-  echo "ZAP baseline exit code: $?"
-  if [[ -n "$OPENAPI_PATH" ]]; then
-    docker run --rm "${net[@]}" -v "$PROJECT_DIR/reports:/zap/wrk:rw" "$ZAP_IMAGE" \
-      zap-api-scan.py -t "$target$OPENAPI_PATH" -f openapi "${rules[@]}" \
-      -r zap-api.html -J zap-api.json -w zap-api.md
-    echo "ZAP API scan exit code: $?"
+run_dast() {
+  echo "==> DAST: OWASP ZAP ($ZAP_SCANS)"
+  if [[ ! -f "$DOCKERFILE" ]]; then
+    echo "Nema $DOCKERFILE, preskacem DAST."
+    return 0
   fi
-  set -e
-  rm -f reports/rules.tsv
+  docker build -f "$DOCKERFILE" -t "$APP_IMAGE" .
+  export APP_URL ZAP_IMAGE OPENAPI_PATH ZAP_RULES ZAP_MAX_MINUTES REPORTS_DIR=reports
+  export ZAP_AUTH_LOGIN_PATH ZAP_AUTH_LOGIN_FORMAT ZAP_AUTH_TYPE ZAP_AUTH_TOKEN_FIELD ZAP_AUTH_VERIFY_PATH
+  local scan failed=()
+  # Kao u CI-ju: svaki sken dobija svjezu instancu aplikacije.
+  for scan in $ZAP_SCANS; do
+    if [[ "$scan" == *-auth && -z "${ZAP_AUTH_CREDENTIALS:-}" ]]; then
+      echo "==> Preskacem $scan: ZAP_AUTH_CREDENTIALS nije postavljen."
+      continue
+    fi
+    start_app
+    if ! ZAP_AUTH_CREDENTIALS="${ZAP_AUTH_CREDENTIALS:-}" bash "$SCRIPT_DIR/zap-scan.sh" "$scan"; then
+      failed+=("$scan")
+    fi
+    stop_app "$scan"
+  done
+  if ((${#failed[@]})); then
+    echo "ZAP skenovi koji nisu uspjeli: ${failed[*]}"
+    return 1
+  fi
 }
 
 run_summary() {

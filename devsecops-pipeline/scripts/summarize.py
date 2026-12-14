@@ -3,7 +3,7 @@
 
 Čita:
   *.sarif           Semgrep, CodeQL, Trivy
-  zap-*.json        OWASP ZAP (baseline i API scan)
+  zap-*.json        OWASP ZAP (baseline, full, api, api-auth, full-auth)
   junit-*.xml       Pytest (funkcionalni i sigurnosni testovi)
 
 Piše:
@@ -30,6 +30,15 @@ from pathlib import Path
 LEVELS = ["high", "medium", "low"]
 
 ZAP_RISK = {"3": "high", "2": "medium", "1": "low", "0": "info"}
+
+# Ime fajla zap-<sken>.json -> ime reda u tabeli
+ZAP_SCANS = {
+    "baseline": "ZAP Baseline (pasivni)",
+    "full": "ZAP Full scan (aktivni, spider)",
+    "full-auth": "ZAP Full scan sa prijavom (aktivni)",
+    "api": "ZAP API scan (aktivni)",
+    "api-auth": "ZAP API scan sa prijavom (aktivni)",
+}
 
 
 def tool_name_for(path: Path, sarif_run: dict) -> str:
@@ -104,7 +113,8 @@ def parse_sarif(path: Path) -> list[tuple[str, list[dict]]]:
 
 def parse_zap(path: Path) -> tuple[str, list[dict]]:
     data = json.loads(path.read_text(encoding="utf-8"))
-    name = "ZAP API scan (aktivni)" if "api" in path.stem else "ZAP Baseline (pasivni)"
+    scan = path.stem.removeprefix("zap-")
+    name = ZAP_SCANS.get(scan, f"ZAP {scan}")
     findings = []
     for site in data.get("site", []):
         for alert in site.get("alerts", []):

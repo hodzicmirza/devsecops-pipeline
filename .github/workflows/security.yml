@@ -49,8 +49,23 @@ jobs:
       app-port: 8000
       health-path: /health
       openapi-path: /openapi.json
+      # DAST: pasivni, full (spider + napadi), API bez prijave i API sa
+      # prijavom. api-auth se prijavljuje kao alice (POST /login, JSON) i
+      # prije skena provjerava da je /orders/1 bez tokena odbijen (401), a
+      # sa tokenom dostupan (200). Bez prijave ZAP nikad ne prodje iza 401.
+      zap-scans: '["baseline","full","api","api-auth"]'
+      zap-max-minutes: 10
+      zap-auth-login-path: /login
+      zap-auth-login-format: json
+      zap-auth-type: bearer
+      zap-auth-token-field: access_token
+      zap-auth-verify-path: /orders/1
       enforce-gate: ${{ inputs.enforce_gate || vars.SECURITY_GATE == 'true' }}
     secrets:
       # Nakon zakrpe V2 aplikacija cita JWT_SECRET iz okruzenja.
       # Bez repo secreta koristi se testna vrijednost samo za CI.
       app-env: JWT_SECRET=${{ secrets.JWT_SECRET || 'ci-only-test-secret' }}
+      # Testni korisnik za autentificirani ZAP sken. alice/alice123 je
+      # testni nalog iz seed podataka demo aplikacije (app/db.py), pa nije
+      # tajna; u pravom projektu ovo je uvijek repo secret.
+      zap-auth-credentials: ${{ secrets.ZAP_AUTH_CREDENTIALS || '{"username":"alice","password":"alice123"}' }}
